@@ -216,7 +216,8 @@ def score_relevance(item, task_desc, keywords=None):
 
 def categorize(item):
     """Categorize a result based on its name and description."""
-    text = f"{item.get('name','')} {item.get('description','')}".lower()
+    topics_text = " ".join(item.get("topics", []))
+    text = f"{item.get('name','')} {item.get('description','')} {topics_text}".lower()
 
     if "skill" in text:
         if "claude" in text:
@@ -440,17 +441,26 @@ def cron_scan(min_stars=DEFAULT_MIN_STARS):
     # Search broadly across multiple query vectors (filtered by min_stars)
     star_filter = f"stars:>={min_stars}" if min_stars > 0 else ""
     searches = [
-        # AGENT SKILLS & Skill collections first
-        (f"topic:agent-skills {star_filter}".strip(), "stars", 15),
-        (f"topic:claude-code-skills {star_filter}".strip(), "stars", 15),
-        (f"topic:claude-code-skill {star_filter}".strip(), "stars", 15),
-        (f"topic:agent-skill {star_filter}".strip(), "stars", 15),
-        (f"awesome \"agent skills\" {star_filter}".strip(), "stars", 15),
-        (f"awesome \"claude skills\" {star_filter}".strip(), "stars", 15),
-        (f"\"agent skills\" {star_filter}".strip(), "stars", 15),
-        (f"hermes agent skill OR plugin OR tool {star_filter}".strip(), "updated", 15),
+        # AGENT SKILLS & Skill collections first (stars & updated vectors)
+        (f"topic:agent-skills {star_filter}".strip(), "stars", 25),
+        (f"topic:agent-skills {star_filter}".strip(), "updated", 25),
+        (f"topic:claude-code-skills {star_filter}".strip(), "stars", 25),
+        (f"topic:claude-code-skills {star_filter}".strip(), "updated", 25),
+        (f"topic:claude-code-skill {star_filter}".strip(), "stars", 25),
+        (f"topic:claude-skills {star_filter}".strip(), "updated", 25),
+        (f"topic:agent-skill {star_filter}".strip(), "stars", 25),
+        (f"topic:agent-skill {star_filter}".strip(), "updated", 25),
+        (f"awesome \"agent skills\" {star_filter}".strip(), "stars", 25),
+        (f"awesome \"agent skills\" {star_filter}".strip(), "updated", 25),
+        (f"awesome \"claude skills\" {star_filter}".strip(), "stars", 25),
+        (f"awesome \"claude code\" {star_filter}".strip(), "updated", 25),
+        (f"\"agent skills\" {star_filter}".strip(), "stars", 25),
+        (f"\"agent skills\" {star_filter}".strip(), "updated", 25),
+        (f"\"claude code\" skills {star_filter}".strip(), "updated", 25),
+        (f"hermes agent skill OR plugin OR tool {star_filter}".strip(), "updated", 25),
         # Standalone tools / CLIs for agents
-        (f"\"coding agent\" CLI OR tool {star_filter}".strip(), "stars", 15),
+        (f"\"coding agent\" CLI OR tool {star_filter}".strip(), "stars", 20),
+        (f"\"coding agent\" CLI OR tool {star_filter}".strip(), "updated", 20),
         # MCP Servers (kept to a minimum)
         (f"topic:mcp-server {star_filter}".strip(), "updated", 10),
     ]
@@ -478,6 +488,17 @@ def cron_scan(min_stars=DEFAULT_MIN_STARS):
     for r in new_discoveries:
         known.add(r["name"])
     save_json(KNOWN_SKILLS_FILE, sorted(known))
+
+    # Save to history
+    if new_discoveries:
+        history = load_json(HISTORY_FILE)
+        history.append({
+            "timestamp": datetime.now().isoformat(),
+            "task": "cron-scan",
+            "results_count": len(new_discoveries),
+            "results": new_discoveries,
+        })
+        save_json(HISTORY_FILE, history[-50:])
 
     # Present new discoveries grouped by category (Skills first, MCPs capped at 2)
     if new_discoveries:
