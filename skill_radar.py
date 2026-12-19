@@ -309,6 +309,9 @@ def web_marketplace_search(task_desc="", keywords=None, max_results=20):
     for m in re.finditer(r'uddg=([^&"]+)[^>]*>(.*?)</a>', body, re.S):
         url = unquote(m.group(1))
         title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        # Skip DuckDuckGo ad redirects (y.js / bing aclink) — not marketplace hits.
+        if "duckduckgo.com/y.js" in url or "ad_domain=" in url or "bing.com/aclick" in url:
+            continue
         if not url.startswith("http") or url in seen:
             continue
         seen.add(url)
