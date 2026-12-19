@@ -627,6 +627,14 @@ def cron_scan(min_stars=DEFAULT_MIN_STARS):
         (f"\"coding agent\" CLI OR tool {star_filter}".strip(), "updated", 20),
         # MCP Servers (kept to a minimum)
         (f"topic:mcp-server {star_filter}".strip(), "updated", 10),
+        # AI stock trading — repos & skills (D-requested standing topic)
+        (f"topic:trading {star_filter}".strip(), "stars", 15),
+        (f"topic:quant {star_filter}".strip(), "stars", 15),
+        (f"ai trading agent OR bot {star_filter}".strip(), "stars", 15),
+        (f"stock market MCP server {star_filter}".strip(), "stars", 10),
+        (f"backtesting agent skill {star_filter}".strip(), "stars", 10),
+        (f"\"claude skill\" trading OR investing OR stocks {star_filter}".strip(), "stars", 10),
+        (f"trading OR stocks OR investing \"agent skill\" {star_filter}".strip(), "updated", 10),
     ]
 
     new_discoveries = []
