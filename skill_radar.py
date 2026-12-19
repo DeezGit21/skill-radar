@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import quote_plus, unquote
 
 # ── Config ──────────────────────────────────────────────────────────
 CONFIG_DIR = Path.home() / ".skill-radar"
@@ -30,6 +31,14 @@ CACHE_FILE = CONFIG_DIR / "cache.json"
 HISTORY_FILE = CONFIG_DIR / "history.json"
 KNOWN_SKILLS_FILE = CONFIG_DIR / "known_skills.json"
 DEFAULT_MIN_STARS = 100
+
+# Marketplace domains treated as curated registries (bypass the star gate).
+MARKETPLACE_DOMAINS = [
+    "hermes-agent.nousresearch.com", "smithery.ai", "pulsemcp.com",
+    "glama.ai", "mcp.so", "mcpmarket.com", "skillsmp.com",
+    "skillmarketplace.ai", "skilldepot.dev", "skilldrop.ai",
+    "agensi.io", "claudecodemarketplace.com", "claudemap.com",
+]
 
 DEFAULT_SOURCES = {
     "github:top-agent-skills": {
@@ -71,8 +80,37 @@ DEFAULT_SOURCES = {
         "url": "https://hermes-agent.nousresearch.com/docs/sitemap.xml",
         "query": "Hermes Agent skill sitemap",
         "enabled": True
+    },
+    "hermes-marketplace": {
+        "type": "hermes_marketplace",
+        "url": "https://hermes-agent.nousresearch.com/marketplace",
+        "query": "Hermes Marketplace (community skills & plugins)",
+        "enabled": True
+    },
+    "npm:mcp-servers": {
+        "type": "npm",
+        "query": "mcp server",
+        "enabled": True
+    },
+    "web:marketplaces": {
+        "type": "web_search",
+        "query": "agent skill OR plugin OR MCP server marketplace",
+        "enabled": True
     }
 }
+
+
+def _curl(url, timeout=15, extra=None):
+    """Fetch a URL with curl, returning text or '' on failure."""
+    cmd = ["curl", "-sL", "--max-time", str(timeout)]
+    if extra:
+        cmd.extend(extra)
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
 
 
 def ensure_config():
@@ -183,6 +221,109 @@ def search_mcp_registry(task_desc=""):
     return results[:30]
 
 
+def hermes_marketplace_search(task_desc="", keywords=None, max_items=15):
+    """Search the official Hermes Marketplace (community skills & plugins).
+
+    Fetches the index page, extracts /marketplace/<slug> entries, then pulls
+    the og:description meta tag from each item page for scoring text.
+    """
+    index = _curl("https://hermes-agent.nousresearch.com/marketplace")
+    if not index:
+        print("  ⚠ Hermes Marketplace index unreachable", file=sys.stderr)
+        return []
+    slugs = []
+    seen = set()
+    for href in re.findall(r'href="(/marketplace/[a-z0-9][a-z0-9-]*)"', index):
+        slug = href.split("/")[-1]
+        if slug not in seen and slug not in ("skills", "plugins"):
+            seen.add(slug)
+            slugs.append(slug)
+    results = []
+    for slug in slugs[:max_items + 10]:
+        page = _curl(f"https://hermes-agent.nousresearch.com/marketplace/{slug}")
+        desc = ""
+        m = re.search(r'(?:property|name)="og:description"\s+content="([^"]+)"', page)
+        if m:
+            desc = html_unescape(m.group(1))[:250]
+        results.append({
+            "name": f"hermes:{slug}",
+            "url": f"https://hermes-agent.nousresearch.com/marketplace/{slug}",
+            "description": desc or slug.replace("-", " "),
+            "source": "hermes-marketplace",
+            "stars": 0,
+        })
+    return results
+
+
+def html_unescape(s):
+    import html
+    return html.unescape(s or "")
+
+
+def npm_search(task_desc="", keywords=None, max_results=15):
+    """Search the npm registry for MCP servers / agent tooling packages."""
+    terms = " ".join(keywords[:3]) if keywords else task_desc
+    text = f"{terms} mcp-server OR mcp OR agent-tool".strip()
+    body = _curl("https://registry.npmjs.org/-/v1/search?size=%d&text=%s"
+                 % (max_results, quote_plus(text)), timeout=12)
+    if not body:
+        return []
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return []
+    results = []
+    for obj in data.get("objects", []):
+        pkg = obj.get("package", {})
+        links = pkg.get("links", {})
+        url = links.get("repository") or links.get("homepage") or \
+              f"https://www.npmjs.com/package/{pkg.get('name','')}"
+        results.append({
+            "name": pkg.get("name", ""),
+            "url": url,
+            "description": (pkg.get("description") or "")[:250],
+            "source": "npm",
+            "stars": 0,
+            "updated_at": pkg.get("date", ""),
+        })
+    return results
+
+
+def web_marketplace_search(task_desc="", keywords=None, max_results=20):
+    """Web search (DuckDuckGo lite) restricted to known marketplace domains.
+
+    Returns marketplace listing pages relevant to the task keywords — this is
+    how Smithery, PulseMCP, Glama, mcp.so and the skill marketplaces get
+    searched without any API keys.
+    """
+    terms = " ".join(keywords[:3]) if keywords else task_desc
+    domain_part = " OR ".join(f"site:{d}" for d in MARKETPLACE_DOMAINS)
+    q = f"{terms} ({domain_part})"
+    body = _curl("https://lite.duckduckgo.com/lite/?q=" + quote_plus(q),
+                 timeout=15, extra=["-A", "Mozilla/5.0"])
+    if not body:
+        print("  ⚠ Web marketplace search unreachable", file=sys.stderr)
+        return []
+    results = []
+    seen = set()
+    for m in re.finditer(r'uddg=([^&"]+)[^>]*>(.*?)</a>', body, re.S):
+        url = unquote(m.group(1))
+        title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        if not url.startswith("http") or url in seen:
+            continue
+        seen.add(url)
+        results.append({
+            "name": title or url,
+            "url": url,
+            "description": "",
+            "source": "web-marketplace",
+            "stars": 0,
+        })
+        if len(results) >= max_results:
+            break
+    return results
+
+
 def score_relevance(item, task_desc, keywords=None):
     """Score how relevant a result is to the task description."""
     text = f"{item.get('name','')} {item.get('description','')} {' '.join(item.get('topics',[]))} {item.get('language','')}".lower()
@@ -218,6 +359,13 @@ def categorize(item):
     """Categorize a result based on its name and description."""
     topics_text = " ".join(item.get("topics", []))
     text = f"{item.get('name','')} {item.get('description','')} {topics_text}".lower()
+
+    if item.get("source") == "hermes-marketplace":
+        return "Hermes Plugin"
+    if item.get("source") == "npm":
+        return "MCP Server" if "mcp" in text else "Tool"
+    if item.get("source") == "web-marketplace":
+        return "Marketplace"
 
     if "skill" in text:
         if "claude" in text:
@@ -281,7 +429,13 @@ def filter_by_min_stars(results, min_stars=DEFAULT_MIN_STARS):
         source = r.get("source", "")
         url = r.get("url", "")
         is_github = source == "github" or "github.com" in url
-        if is_github:
+        # Curated marketplaces/registries (Hermes Marketplace, npm, Smithery,
+        # PulseMCP, Glama, mcp.so, ...) bypass the star gate — they are
+        # human-vetted listings, not raw repos.
+        is_marketplace = source in ("hermes-marketplace", "npm", "web-marketplace") \
+            or any(f"https://{d}" in url or f"http://{d}" in url or f"www.{d}" in url
+                   for d in MARKETPLACE_DOMAINS)
+        if is_github and not is_marketplace:
             if stars >= min_stars:
                 filtered.append(r)
         else:
@@ -323,6 +477,12 @@ def discover(task_desc, max_results=15, min_stars=DEFAULT_MIN_STARS):
             results = github_search(query)
         elif source_type == "mcp":
             results = search_mcp_registry(task_desc)
+        elif source_type == "hermes_marketplace":
+            results = hermes_marketplace_search(task_desc, task_keywords)
+        elif source_type == "npm":
+            results = npm_search(task_desc, task_keywords)
+        elif source_type == "web_search":
+            results = web_marketplace_search(task_desc, task_keywords)
         elif source_type == "url":
             # Fetch from URL and parse links
             try:
@@ -409,7 +569,8 @@ def present_results(results, task_desc):
         by_category[cat].append(r)
 
     count = 0
-    for category in ["MCP Server", "Agent Skill", "Claude Skill", "Tool", "Plugin", "Cursor Rule", "Other"]:
+    for category in ["Hermes Plugin", "MCP Server", "Agent Skill", "Claude Skill",
+                     "Tool", "Plugin", "Cursor Rule", "Marketplace", "Other"]:
         if category not in by_category:
             continue
         items = by_category[category]
@@ -483,6 +644,20 @@ def cron_scan(min_stars=DEFAULT_MIN_STARS):
                     seen_urls.add(url)
         except Exception:
             continue
+
+    # Non-GitHub marketplace sweeps (curated registries — no star gate)
+    marketplace_sweeps = [
+        ("hermes-marketplace", hermes_marketplace_search()),
+        ("npm", npm_search("agent mcp server tool")),
+        ("web", web_marketplace_search("agent skills plugins MCP servers")),
+    ]
+    for src_name, sweep_results in marketplace_sweeps:
+        for r in sweep_results:
+            if r["name"] not in known and r["url"] not in seen_urls:
+                r["discovery_date"] = datetime.now().isoformat()
+                r["category"] = categorize(r)
+                new_discoveries.append(r)
+                seen_urls.add(r["url"])
 
     # Update known list
     for r in new_discoveries:
@@ -587,6 +762,11 @@ Examples:
     rm_src = subparsers.add_parser("remove-source", help="Remove a source")
     rm_src.add_argument("name", type=str, help="Source name to remove")
 
+    # reset-history
+    subparsers.add_parser(
+        "reset-history",
+        help="Clear recommendation history, known-skills list and cache (fresh start)")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -642,6 +822,12 @@ Examples:
             print(f"✅ Removed source: {args.name}")
         else:
             print(f"Source '{args.name}' not found.")
+
+    elif args.command == "reset-history":
+        ensure_config()
+        for fn in [HISTORY_FILE, CACHE_FILE, KNOWN_SKILLS_FILE]:
+            save_json(fn, [])
+        print("🧹 History reset: history.json, known_skills.json and cache.json cleared.")
 
 
 if __name__ == "__main__":
